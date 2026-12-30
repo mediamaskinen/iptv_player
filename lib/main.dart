@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -6,12 +7,17 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'cinemeta_service.dart';
 import 'opensubtitles_service.dart';
+import 'playback_position_store.dart';
+import 'player_settings.dart';
 import 'xtream_service.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
+  await PlayerSettings.load();
+  await StreamInfoSettings.load();
+  await SubtitleLanguageSettings.load();
   runApp(const MyApp());
 }
 
@@ -207,11 +213,19 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> {
   int _selectedIndex = 0;
+  bool _hideNav = false;
 
   @override
   Widget build(BuildContext context) {
     final pages = [
-      LiveTvScreen(service: widget.service),
+      LiveTvScreen(
+        service: widget.service,
+        onFullscreenChanged: (isFs) {
+          if (mounted && _hideNav != isFs) {
+            setState(() => _hideNav = isFs);
+          }
+        },
+      ),
       CinemetaVodScreen(service: widget.service, isSeries: false),
       CinemetaVodScreen(service: widget.service, isSeries: true),
       SettingsScreen(onLogout: widget.onLogout),
@@ -220,35 +234,38 @@ class _MainShellState extends State<MainShell> {
     return Scaffold(
       body: Row(
         children: [
-          NavigationRail(
-            backgroundColor: const Color(0xFF14161B),
-            selectedIndex: _selectedIndex,
-            onDestinationSelected: (idx) => setState(() => _selectedIndex = idx),
-            labelType: NavigationRailLabelType.all,
-            destinations: const [
-              NavigationRailDestination(
-                icon: Icon(Icons.live_tv_outlined),
-                selectedIcon: Icon(Icons.live_tv),
-                label: Text('Live TV'),
-              ),
-              NavigationRailDestination(
-                icon: Icon(Icons.movie_outlined),
-                selectedIcon: Icon(Icons.movie),
-                label: Text('Filmer'),
-              ),
-              NavigationRailDestination(
-                icon: Icon(Icons.tv_outlined),
-                selectedIcon: Icon(Icons.tv),
-                label: Text('Serier'),
-              ),
-              NavigationRailDestination(
-                icon: Icon(Icons.settings_outlined),
-                selectedIcon: Icon(Icons.settings),
-                label: Text('Inställningar'),
-              ),
-            ],
-          ),
-          const VerticalDivider(width: 1),
+          if (!_hideNav) ...[
+            NavigationRail(
+              backgroundColor: const Color(0xFF14161B),
+              selectedIndex: _selectedIndex,
+              onDestinationSelected: (idx) =>
+                  setState(() => _selectedIndex = idx),
+              labelType: NavigationRailLabelType.all,
+              destinations: const [
+                NavigationRailDestination(
+                  icon: Icon(Icons.live_tv_outlined),
+                  selectedIcon: Icon(Icons.live_tv),
+                  label: Text('Live TV'),
+                ),
+                NavigationRailDestination(
+                  icon: Icon(Icons.movie_outlined),
+                  selectedIcon: Icon(Icons.movie),
+                  label: Text('Filmer'),
+                ),
+                NavigationRailDestination(
+                  icon: Icon(Icons.tv_outlined),
+                  selectedIcon: Icon(Icons.tv),
+                  label: Text('Serier'),
+                ),
+                NavigationRailDestination(
+                  icon: Icon(Icons.settings_outlined),
+                  selectedIcon: Icon(Icons.settings),
+                  label: Text('Inställningar'),
+                ),
+              ],
+            ),
+            const VerticalDivider(width: 1),
+          ],
           Expanded(child: pages[_selectedIndex]),
         ],
       ),
@@ -256,10 +273,53 @@ class _MainShellState extends State<MainShell> {
   }
 }
 
+/// Returnerar hur mycket undertextstorleken ska ändras för en tangenttryckning.
+double? _subtitleSizeDeltaForKey(LogicalKeyboardKey key) {
+  if (key == LogicalKeyboardKey.equal ||
+      key == LogicalKeyboardKey.add ||
+      key == LogicalKeyboardKey.numpadAdd ||
+      key == LogicalKeyboardKey.bracketRight) {
+    return 2.0;
+  }
+  if (key == LogicalKeyboardKey.minus ||
+      key == LogicalKeyboardKey.numpadSubtract ||
+      key == LogicalKeyboardKey.bracketLeft) {
+    return -2.0;
+  }
+  return null;
+}
+
+/// Väljer automatiskt inbäddad undertext som matchar valt standardspråk.
+/// Om ingen matchar stängs undertexter av så att t.ex. danska inte väljs av misstag.
+bool _autoSelectSubtitleTrack(
+    Player player, Tracks tracks, bool alreadyApplied) {
+  final candidates = tracks.subtitle
+      .where((t) => t.id != 'auto' && t.id != 'no')
+      .toList();
+  if (candidates.isEmpty) return false;
+  if (alreadyApplied) return true;
+
+  final preferred = SubtitleLanguageSettings.preferred.value;
+  final match = candidates.firstWhere(
+    (t) => OpenSubtitlesService.matchesTrackLanguage(
+      '${t.title ?? ''} ${t.language ?? ''}',
+      preferred,
+    ),
+    orElse: () => const SubtitleTrack('', null, null),
+  );
+  player.setSubtitleTrack(match.id.isNotEmpty ? match : SubtitleTrack.no());
+  return true;
+}
+
 /// ================= LIVE TV (TiviMate-känsla) =================
 class LiveTvScreen extends StatefulWidget {
   final XtreamService service;
-  const LiveTvScreen({super.key, required this.service});
+  final ValueChanged<bool>? onFullscreenChanged;
+  const LiveTvScreen({
+    super.key,
+    required this.service,
+    this.onFullscreenChanged,
+  });
 
   @override
   State<LiveTvScreen> createState() => _LiveTvScreenState();
@@ -267,20 +327,28 @@ class LiveTvScreen extends StatefulWidget {
 
 class _LiveTvScreenState extends State<LiveTvScreen> {
   static const String _favCategoryId = '__favorites__';
+  static const String _prefsHiddenLiveCategories = 'hidden_live_category_ids';
 
-  late final player = Player();
+  late final player = Player(
+    configuration: PlayerConfiguration(bufferSize: PlayerSettings.bufferBytes),
+  );
   late final controller = VideoController(player);
 
+  List<XtreamCategory> _allCategories = [];
   List<XtreamCategory> _categories = [];
   List<XtreamChannel> _allChannelsCache = [];
   List<XtreamChannel> _channels = [];
   Set<int> _favoriteIds = {};
+  Set<String> _hiddenCategoryIds = {};
 
   String? _selectedCategoryId;
   XtreamChannel? _activeChannel;
   bool _loadingCategories = true;
   bool _loadingChannels = false;
 
+  static const MethodChannel _windowChannel = MethodChannel('app.window/fullscreen');
+  StreamSubscription<Tracks>? _tracksSub;
+  bool _autoSubtitleApplied = false;
   bool _isFullscreen = false;
   bool _showOsd = false;
   Timer? _osdTimer;
@@ -289,11 +357,18 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
   @override
   void initState() {
     super.initState();
+    _loadSubStyle();
+    _tracksSub = player.stream.tracks.listen((tracks) {
+      if (!mounted) return;
+      _autoSubtitleApplied =
+          _autoSelectSubtitleTrack(player, tracks, _autoSubtitleApplied);
+    });
     _initData();
   }
 
   @override
   void dispose() {
+    _tracksSub?.cancel();
     _osdTimer?.cancel();
     _fullscreenFocusNode.dispose();
     player.dispose();
@@ -304,6 +379,8 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
     final prefs = await SharedPreferences.getInstance();
     final saved = prefs.getStringList('favorite_stream_ids') ?? [];
     _favoriteIds = saved.map((e) => int.tryParse(e)).whereType<int>().toSet();
+    final hidden = prefs.getStringList(_prefsHiddenLiveCategories) ?? [];
+    _hiddenCategoryIds = hidden.toSet();
     await _loadCategories();
   }
 
@@ -327,22 +404,211 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
     );
   }
 
+  List<XtreamCategory> _visibleCategories() {
+    return _allCategories
+        .where((c) => !_hiddenCategoryIds.contains(c.id))
+        .toList();
+  }
+
   Future<void> _loadCategories() async {
     try {
       final cats = await widget.service.getLiveCategories();
       final favCat = XtreamCategory(id: _favCategoryId, name: '★ Favoriter');
+      final visible = cats.where((c) => !_hiddenCategoryIds.contains(c.id)).toList();
       setState(() {
-        _categories = [favCat, ...cats];
+        _allCategories = cats;
+        _categories = [favCat, ...visible];
         _loadingCategories = false;
       });
       if (_favoriteIds.isNotEmpty) {
         _selectCategory(_favCategoryId);
-      } else if (cats.isNotEmpty) {
-        _selectCategory(cats.first.id);
+      } else if (visible.isNotEmpty) {
+        _selectCategory(visible.first.id);
+      } else {
+        setState(() {
+          _selectedCategoryId = null;
+          _channels = [];
+          _activeChannel = null;
+        });
       }
     } catch (_) {
       setState(() => _loadingCategories = false);
     }
+  }
+
+  Future<void> _saveHiddenCategories() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_prefsHiddenLiveCategories, _hiddenCategoryIds.toList());
+  }
+
+  Future<void> _openCategoryManager() async {
+    final tempHidden = Set<String>.from(_hiddenCategoryIds);
+    final searchCtrl = TextEditingController();
+    String query = '';
+    await showDialog<void>(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            final filtered = _allCategories.where((cat) {
+              if (query.isEmpty) return true;
+              final q = query.toLowerCase();
+              return cat.name.toLowerCase().contains(q);
+            }).toList();
+            return AlertDialog(
+              title: const Text('Visa/dölj grupper'),
+              content: SizedBox(
+                width: 900,
+                height: 560,
+                child: _allCategories.isEmpty
+                    ? const Center(child: Text('Inga grupper tillgängliga.'))
+                    : Column(
+                        children: [
+                          TextField(
+                            controller: searchCtrl,
+                            autofocus: true,
+                            decoration: InputDecoration(
+                              hintText: 'Filtrera grupper (t.ex. SE)',
+                              prefixIcon: const Icon(Icons.search),
+                              border: const OutlineInputBorder(),
+                              isDense: true,
+                              suffixIcon: query.isEmpty
+                                  ? null
+                                  : IconButton(
+                                      tooltip: 'Rensa filter',
+                                      icon: const Icon(Icons.clear),
+                                      onPressed: () {
+                                        searchCtrl.clear();
+                                        setDialogState(() => query = '');
+                                      },
+                                    ),
+                            ),
+                            onChanged: (value) =>
+                                setDialogState(() => query = value.trim()),
+                          ),
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              query.isEmpty
+                                  ? '${_allCategories.length} grupper'
+                                  : '${filtered.length} av ${_allCategories.length} grupper',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Colors.white.withValues(alpha: 0.65),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Expanded(
+                            child: filtered.isEmpty
+                                ? const Center(
+                                    child: Text('Inga grupper matchar filtret.'),
+                                  )
+                                : GridView.builder(
+                                    itemCount: filtered.length,
+                                    gridDelegate:
+                                        const SliverGridDelegateWithFixedCrossAxisCount(
+                                      crossAxisCount: 3,
+                                      mainAxisExtent: 44,
+                                      crossAxisSpacing: 8,
+                                      mainAxisSpacing: 2,
+                                    ),
+                                    itemBuilder: (context, i) {
+                                      final cat = filtered[i];
+                                      final visible = !tempHidden.contains(cat.id);
+                                      return CheckboxListTile(
+                                        value: visible,
+                                        dense: true,
+                                        contentPadding: EdgeInsets.zero,
+                                        visualDensity: VisualDensity.compact,
+                                        controlAffinity:
+                                            ListTileControlAffinity.leading,
+                                        title: Text(
+                                          cat.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                        onChanged: (value) {
+                                          setDialogState(() {
+                                            if (value == true) {
+                                              tempHidden.remove(cat.id);
+                                            } else {
+                                              tempHidden.add(cat.id);
+                                            }
+                                          });
+                                        },
+                                      );
+                                    },
+                                  ),
+                          ),
+                        ],
+                      ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    setDialogState(() {
+                      for (final cat in filtered) {
+                        tempHidden.remove(cat.id);
+                      }
+                    });
+                  },
+                  child: Text(query.isEmpty ? 'Visa alla' : 'Visa matchande'),
+                ),
+                TextButton(
+                  onPressed: () {
+                    setDialogState(() {
+                      for (final cat in filtered) {
+                        tempHidden.add(cat.id);
+                      }
+                    });
+                  },
+                  child: Text(query.isEmpty ? 'Dölj alla' : 'Dölj matchande'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Avbryt'),
+                ),
+                FilledButton(
+                  onPressed: () async {
+                    setState(() {
+                      _hiddenCategoryIds = Set<String>.from(tempHidden);
+                      final visible = _visibleCategories();
+                      _categories = [
+                        XtreamCategory(id: _favCategoryId, name: '★ Favoriter'),
+                        ...visible,
+                      ];
+                      if (_selectedCategoryId != null &&
+                          _selectedCategoryId != _favCategoryId &&
+                          _hiddenCategoryIds.contains(_selectedCategoryId!)) {
+                        _selectedCategoryId = null;
+                        _channels = [];
+                        _activeChannel = null;
+                      }
+                    });
+                    await _saveHiddenCategories();
+                    if (context.mounted) Navigator.pop(context);
+                    if (_selectedCategoryId == null) {
+                      final visible = _visibleCategories();
+                      if (_favoriteIds.isNotEmpty) {
+                        await _selectCategory(_favCategoryId);
+                      } else if (visible.isNotEmpty) {
+                        await _selectCategory(visible.first.id);
+                      }
+                    }
+                  },
+                  child: const Text('Spara'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    // Dispose after dialog exit animation to avoid "used after being disposed".
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    searchCtrl.dispose();
   }
 
   Future<void> _selectCategory(String categoryId) async {
@@ -382,6 +648,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
     }
 
     setState(() => _activeChannel = channel);
+    _autoSubtitleApplied = false;
     player.open(Media(widget.service.getLiveStreamUrl(channel.streamId)));
     _loadEpg(channel.streamId);
     if (_isFullscreen) _triggerOsd();
@@ -394,6 +661,34 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
   Future<void> _loadSubStyle() async {
     final style = await SubtitleStyleConfig.load();
     if (mounted) setState(() => _subStyle = style);
+  }
+
+  Future<void> _adjustSubtitleSize(double delta) async {
+    final newSize = (_subStyle.fontSize + delta).clamp(18.0, 60.0).toDouble();
+    if (newSize == _subStyle.fontSize) return;
+    final updated = SubtitleStyleConfig(
+      fontSize: newSize,
+      textColorKey: _subStyle.textColorKey,
+      bgOpacity: _subStyle.bgOpacity,
+    );
+    setState(() => _subStyle = updated);
+    await SubtitleStyleConfig.save(
+      fontSize: updated.fontSize,
+      textColorKey: updated.textColorKey,
+      bgOpacity: updated.bgOpacity,
+    );
+  }
+
+  Future<void> _openLiveAudioTrackSheet() async {
+    if (_activeChannel == null || !mounted) return;
+    await showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF16181D),
+      builder: (_) => _AudioTrackPickerSheet(player: player),
+    );
+    if (_isFullscreen && mounted) {
+      _fullscreenFocusNode.requestFocus();
+    }
   }
 
   Future<void> _openLiveSubtitleSheet() async {
@@ -457,21 +752,34 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
     return '$h:$m';
   }
 
-  void _enterFullscreen() {
+  Future<void> _setNativeFullscreen(bool enter) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) return;
+    try {
+      await _windowChannel.invokeMethod<bool>(enter ? 'enter' : 'exit');
+    } catch (_) {
+      // Ignore if native channel is unavailable (e.g. during hot reload before restart).
+    }
+  }
+
+  Future<void> _enterFullscreen() async {
     if (_activeChannel == null) return;
     setState(() => _isFullscreen = true);
+    widget.onFullscreenChanged?.call(true);
     _triggerOsd();
+    await _setNativeFullscreen(true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _fullscreenFocusNode.requestFocus();
     });
   }
 
-  void _exitFullscreen() {
+  Future<void> _exitFullscreen() async {
     _osdTimer?.cancel();
     setState(() {
       _isFullscreen = false;
       _showOsd = false;
     });
+    widget.onFullscreenChanged?.call(false);
+    await _setNativeFullscreen(false);
   }
 
   void _triggerOsd() {
@@ -514,6 +822,16 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
             _zapChannel(1);
             return KeyEventResult.handled;
           }
+          if (event.logicalKey == LogicalKeyboardKey.keyA) {
+            _triggerOsd();
+            _openLiveAudioTrackSheet();
+            return KeyEventResult.handled;
+          }
+          final subDelta = _subtitleSizeDeltaForKey(event.logicalKey);
+          if (subDelta != null) {
+            _adjustSubtitleSize(subDelta);
+            return KeyEventResult.handled;
+          }
           return KeyEventResult.ignored;
         },
         child: GestureDetector(
@@ -527,6 +845,14 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                   controller: controller,
                   controls: NoVideoControls,
                   subtitleViewConfiguration: _buildSubtitleConfig(),
+                ),
+              ),
+              Positioned(
+                top: 20,
+                left: 20,
+                child: _StreamInfoOverlay(
+                  key: ValueKey('stream_info_fs_${_activeChannel?.streamId}'),
+                  player: player,
                 ),
               ),
               AnimatedOpacity(
@@ -569,13 +895,23 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                                       fontSize: 22,
                                       fontWeight: FontWeight.w600)),
                               const SizedBox(height: 4),
-                              Text('Upp/Ner: byt kanal  •  Esc / Klick: tillbaka',
+                              Text('Upp/Ner: byt kanal  •  A: ljudspår  •  Esc / Klick: tillbaka',
                                   style: TextStyle(
                                       fontSize: 13,
                                       color:
                                           Colors.white.withValues(alpha: 0.65))),
                             ],
                           ),
+                        ),
+                        IconButton(
+                          tooltip: 'Ljudspår',
+                          icon: const Icon(Icons.audiotrack),
+                          onPressed: _openLiveAudioTrackSheet,
+                        ),
+                        IconButton(
+                          tooltip: 'Undertexter',
+                          icon: const Icon(Icons.subtitles),
+                          onPressed: _openLiveSubtitleSheet,
                         ),
                       ],
                     ),
@@ -588,11 +924,27 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
       );
     }
 
-    return Scaffold(
+    return Focus(
+      autofocus: true,
+      onKeyEvent: (node, event) {
+        if (event is! KeyDownEvent) return KeyEventResult.ignored;
+        final subDelta = _subtitleSizeDeltaForKey(event.logicalKey);
+        if (subDelta != null) {
+          _adjustSubtitleSize(subDelta);
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: Text(_activeChannel?.name ?? 'Live TV'),
         backgroundColor: const Color(0xFF16181D),
         actions: [
+          IconButton(
+            tooltip: 'Visa/dölj grupper',
+            icon: const Icon(Icons.filter_list),
+            onPressed: _openCategoryManager,
+          ),
           if (_channels.isNotEmpty)
             TextButton.icon(
               icon: const Icon(Icons.view_agenda_outlined, size: 18),
@@ -615,6 +967,12 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
             ),
           if (_activeChannel != null)
             IconButton(
+              tooltip: 'Ljudspår',
+              icon: const Icon(Icons.audiotrack),
+              onPressed: _openLiveAudioTrackSheet,
+            ),
+          if (_activeChannel != null)
+            IconButton(
               tooltip: 'Undertexter',
               icon: const Icon(Icons.subtitles),
               onPressed: _openLiveSubtitleSheet,
@@ -633,28 +991,70 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
             width: 220,
             child: _loadingCategories
                 ? const Center(child: CircularProgressIndicator())
-                : ListView.builder(
-                    itemCount: _categories.length,
-                    itemBuilder: (context, i) {
-                      final cat = _categories[i];
-                      final selected = cat.id == _selectedCategoryId;
-                      return _TvFocusTile(
-                        selected: selected,
-                        onTap: () => _selectCategory(cat.id),
-                        child: Text(
-                          cat.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontWeight:
-                                selected ? FontWeight.w600 : FontWeight.normal,
-                            color: cat.id == _favCategoryId
-                                ? Colors.amber
-                                : Colors.white,
+                : Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Grupper',
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: 0.8),
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: _openCategoryManager,
+                              child: const Text('Hantera'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Divider(height: 1),
+                      if (_visibleCategories().isEmpty && !_loadingCategories)
+                        const Expanded(
+                          child: Center(
+                            child: Padding(
+                              padding: EdgeInsets.all(16),
+                              child: Text(
+                                'Alla grupper är dolda.\nTryck på "Hantera" för att visa några igen.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: Colors.white54),
+                              ),
+                            ),
+                          ),
+                        )
+                      else
+                        Expanded(
+                          child: ListView.builder(
+                            itemCount: _categories.length,
+                            itemBuilder: (context, i) {
+                              final cat = _categories[i];
+                              final selected = cat.id == _selectedCategoryId;
+                              return _TvFocusTile(
+                                selected: selected,
+                                onTap: () => _selectCategory(cat.id),
+                                child: Text(
+                                  cat.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontWeight: selected
+                                        ? FontWeight.w600
+                                        : FontWeight.normal,
+                                    color: cat.id == _favCategoryId
+                                        ? Colors.amber
+                                        : Colors.white,
+                                  ),
+                                ),
+                              );
+                            },
                           ),
                         ),
-                      );
-                    },
+                    ],
                   ),
           ),
           const VerticalDivider(width: 1),
@@ -747,10 +1147,25 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
                               ))
                         : GestureDetector(
                             onTap: _enterFullscreen,
-                            child: Video(
-                              controller: controller,
-                              controls: NoVideoControls,
-                              subtitleViewConfiguration: _buildSubtitleConfig(),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                Video(
+                                  controller: controller,
+                                  controls: NoVideoControls,
+                                  subtitleViewConfiguration:
+                                      _buildSubtitleConfig(),
+                                ),
+                                Positioned(
+                                  top: 10,
+                                  left: 10,
+                                  child: _StreamInfoOverlay(
+                                    key: ValueKey(
+                                        'stream_info_${_activeChannel?.streamId}'),
+                                    player: player,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                   ),
@@ -893,6 +1308,7 @@ class _LiveTvScreenState extends State<LiveTvScreen> {
             ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -1288,48 +1704,44 @@ class _GroupEpgScreenState extends State<_GroupEpgScreen> {
           width: width - 2,
           child: InkWell(
             onTap: () => widget.onSelectChannel(ch),
-            child: Tooltip(
-              message:
-                  '${_fmtTime(p.start!)}–${_fmtTime(p.end!)}  ${p.title}${p.description.isNotEmpty ? '\n${p.description}' : ''}',
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
+            child: Container(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: p.isNow
+                    ? Colors.blueAccent.withValues(alpha: 0.28)
+                    : const Color(0xFF1E222B),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(
                   color: p.isNow
-                      ? Colors.blueAccent.withValues(alpha: 0.28)
-                      : const Color(0xFF1E222B),
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(
-                    color: p.isNow
-                        ? Colors.blueAccent.withValues(alpha: 0.7)
-                        : Colors.white.withValues(alpha: 0.08),
+                      ? Colors.blueAccent.withValues(alpha: 0.7)
+                      : Colors.white.withValues(alpha: 0.08),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    p.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight:
+                          p.isNow ? FontWeight.w600 : FontWeight.normal,
+                    ),
                   ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      p.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight:
-                            p.isNow ? FontWeight.w600 : FontWeight.normal,
-                      ),
+                  Text(
+                    '${_fmtTime(p.start!)}–${_fmtTime(p.end!)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 10,
+                      color: Colors.white54,
                     ),
-                    Text(
-                      '${_fmtTime(p.start!)}–${_fmtTime(p.end!)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 10,
-                        color: Colors.white54,
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -2224,15 +2636,124 @@ class SimpleVideoPlayerScreen extends StatefulWidget {
 }
 
 class _SimpleVideoPlayerScreenState extends State<SimpleVideoPlayerScreen> {
-  late final player = Player();
+  late final player = Player(
+    configuration: PlayerConfiguration(bufferSize: PlayerSettings.bufferBytes),
+  );
   late final controller = VideoController(player);
   SubtitleStyleConfig _subStyle = const SubtitleStyleConfig();
+  StreamSubscription<Tracks>? _tracksSub;
+  StreamSubscription<bool>? _completedSub;
+  Timer? _progressTimer;
+  bool _autoSubtitleApplied = false;
+  late final String _resumeKey = PlaybackPositionStore.keyFor(widget.url);
 
   @override
   void initState() {
     super.initState();
     _loadSubStyle();
-    player.open(Media(widget.url));
+    _tracksSub = player.stream.tracks.listen((tracks) {
+      if (!mounted) return;
+      _autoSubtitleApplied =
+          _autoSelectSubtitleTrack(player, tracks, _autoSubtitleApplied);
+    });
+    _completedSub = player.stream.completed.listen((completed) {
+      if (completed) PlaybackPositionStore.clear(_resumeKey);
+    });
+    _initPlayback();
+  }
+
+  String _fmtDuration(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return h > 0 ? '$h:$m:$s' : '$m:$s';
+  }
+
+  Future<bool?> _showResumeDialog(Duration position, Duration? duration) {
+    return showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Återuppta uppspelning?'),
+        content: Text(
+          duration != null && duration.inMilliseconds > 0
+              ? 'Du var vid ${_fmtDuration(position)} av ${_fmtDuration(duration)}. Vill du fortsätta därifrån?'
+              : 'Du var vid ${_fmtDuration(position)}. Vill du fortsätta därifrån?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Börja om'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Återuppta'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _initPlayback() async {
+    final saved = await PlaybackPositionStore.load(_resumeKey);
+    if (!mounted) return;
+    try {
+      await player.open(Media(widget.url), play: false);
+    } catch (_) {
+      if (mounted) await player.play();
+      return;
+    }
+    if (!mounted) return;
+
+    Duration? seekTo;
+    if (saved != null && saved.position.inSeconds >= 10) {
+      final dur = saved.duration ?? player.state.duration;
+      final nearEnd = dur.inMilliseconds > 0 &&
+          saved.position >= dur - const Duration(seconds: 30);
+      if (!nearEnd) {
+        seekTo = saved.position;
+      } else {
+        await PlaybackPositionStore.clear(_resumeKey);
+      }
+    }
+
+    if (seekTo != null) {
+      final resume = await _showResumeDialog(
+        seekTo,
+        player.state.duration.inMilliseconds > 0
+            ? player.state.duration
+            : saved?.duration,
+      );
+      if (!mounted) return;
+      if (resume == true) {
+        try {
+          await player.seek(seekTo);
+        } catch (_) {
+          // Om seek inte lyckas börjar vi om från början.
+        }
+      }
+    }
+
+    _progressTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      _saveProgress();
+    });
+    try {
+      await player.play();
+    } catch (_) {
+      // Ignorera uppspelningsfel här; media_kit visar fel i spelaren.
+    }
+  }
+
+  Future<void> _saveProgress({bool force = false}) async {
+    if (!force && !mounted) return;
+    final pos = player.state.position;
+    final dur = player.state.duration;
+    if (pos.inMilliseconds <= 0 || dur.inMilliseconds <= 0) return;
+    if (pos >= dur - const Duration(seconds: 15)) {
+      await PlaybackPositionStore.clear(_resumeKey);
+      return;
+    }
+    await PlaybackPositionStore.save(_resumeKey, position: pos, duration: dur);
   }
 
   Future<void> _loadSubStyle() async {
@@ -2240,10 +2761,40 @@ class _SimpleVideoPlayerScreenState extends State<SimpleVideoPlayerScreen> {
     if (mounted) setState(() => _subStyle = style);
   }
 
+  Future<void> _adjustSubtitleSize(double delta) async {
+    final newSize = (_subStyle.fontSize + delta).clamp(18.0, 60.0).toDouble();
+    if (newSize == _subStyle.fontSize) return;
+    final updated = SubtitleStyleConfig(
+      fontSize: newSize,
+      textColorKey: _subStyle.textColorKey,
+      bgOpacity: _subStyle.bgOpacity,
+    );
+    setState(() => _subStyle = updated);
+    await SubtitleStyleConfig.save(
+      fontSize: updated.fontSize,
+      textColorKey: updated.textColorKey,
+      bgOpacity: updated.bgOpacity,
+    );
+  }
+
   @override
   void dispose() {
+    _progressTimer?.cancel();
+    _completedSub?.cancel();
+    _tracksSub?.cancel();
+    _saveProgress(force: true);
     player.dispose();
     super.dispose();
+  }
+
+  Future<void> _openAudioTrackSheet() async {
+    if (!mounted) return;
+    await showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF16181D),
+      builder: (_) => _AudioTrackPickerSheet(player: player),
+    );
+    if (mounted) Focus.of(context).requestFocus();
   }
 
   Future<void> _openSubtitleSheet() async {
@@ -2268,12 +2819,28 @@ class _SimpleVideoPlayerScreenState extends State<SimpleVideoPlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return Focus(
+      autofocus: true,
+      onKeyEvent: (node, event) {
+        if (event is! KeyDownEvent) return KeyEventResult.ignored;
+        final subDelta = _subtitleSizeDeltaForKey(event.logicalKey);
+        if (subDelta != null) {
+          _adjustSubtitleSize(subDelta);
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
         title: Text(widget.title),
         backgroundColor: Colors.black.withValues(alpha: 0.7),
         actions: [
+          IconButton(
+            tooltip: 'Ljudspår',
+            icon: const Icon(Icons.audiotrack),
+            onPressed: _openAudioTrackSheet,
+          ),
           IconButton(
             tooltip: 'Undertexter (OpenSubtitles)',
             icon: const Icon(Icons.subtitles),
@@ -2281,21 +2848,32 @@ class _SimpleVideoPlayerScreenState extends State<SimpleVideoPlayerScreen> {
           ),
         ],
       ),
-      body: Center(
-        child: Video(
-          controller: controller,
-          subtitleViewConfiguration: SubtitleViewConfiguration(
-            style: TextStyle(
-              height: 1.4,
-              fontSize: _subStyle.fontSize,
-              color: _subStyle.textColor,
-              backgroundColor: _subStyle.backgroundColor,
-              fontWeight: FontWeight.w500,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          Center(
+            child: Video(
+              controller: controller,
+              subtitleViewConfiguration: SubtitleViewConfiguration(
+                style: TextStyle(
+                  height: 1.4,
+                  fontSize: _subStyle.fontSize,
+                  color: _subStyle.textColor,
+                  backgroundColor: _subStyle.backgroundColor,
+                  fontWeight: FontWeight.w500,
+                ),
+                textAlign: TextAlign.center,
+                padding: const EdgeInsets.all(24.0),
+              ),
             ),
-            textAlign: TextAlign.center,
-            padding: const EdgeInsets.all(24.0),
           ),
-        ),
+          Positioned(
+            top: 12,
+            left: 12,
+            child: _StreamInfoOverlay(player: player),
+          ),
+        ],
+      ),
       ),
     );
   }
@@ -2330,10 +2908,7 @@ class _SubtitlePickerSheetState extends State<_SubtitlePickerSheet> {
   void initState() {
     super.initState();
     _queryCtrl = TextEditingController(text: widget.initialQuery);
-    _language = OpenSubtitlesService.supportedLanguages
-            .containsKey(widget.initialLanguage)
-        ? widget.initialLanguage
-        : OpenSubtitlesService.defaultLanguage;
+    _language = SubtitleLanguageSettings.preferred.value;
   }
 
   @override
@@ -2395,9 +2970,21 @@ class _SubtitlePickerSheetState extends State<_SubtitlePickerSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final preferred = SubtitleLanguageSettings.preferred.value;
     final embedded = widget.player.state.tracks.subtitle
         .where((t) => t.id != 'auto' && t.id != 'no')
-        .toList();
+        .toList()
+      ..sort((a, b) {
+        final am = OpenSubtitlesService.matchesTrackLanguage(
+            '${a.title ?? ''} ${a.language ?? ''}', preferred)
+            ? 0
+            : 1;
+        final bm = OpenSubtitlesService.matchesTrackLanguage(
+            '${b.title ?? ''} ${b.language ?? ''}', preferred)
+            ? 0
+            : 1;
+        return am.compareTo(bm);
+      });
     final activeTrack = widget.player.state.track.subtitle;
 
     return Padding(
@@ -2543,6 +3130,399 @@ class _SubtitlePickerSheetState extends State<_SubtitlePickerSheet> {
   }
 }
 
+String _fmtBitrate(int bitrate) {
+  if (bitrate >= 1000000) {
+    return '${(bitrate / 1000000).toStringAsFixed(1)} Mbps';
+  }
+  return '${(bitrate / 1000).round()} kbps';
+}
+
+String _audioChannelLabel(int count) {
+  switch (count) {
+    case 1:
+      return 'Mono';
+    case 2:
+      return 'Stereo';
+    case 6:
+      return '5.1';
+    case 7:
+      return '6.1';
+    case 8:
+      return '7.1';
+    default:
+      return '$count kanaler';
+  }
+}
+
+/// Listar och låter användaren välja ljudspår från den aktuella strömmen.
+class _AudioTrackPickerSheet extends StatefulWidget {
+  final Player player;
+
+  const _AudioTrackPickerSheet({required this.player});
+
+  @override
+  State<_AudioTrackPickerSheet> createState() => _AudioTrackPickerSheetState();
+}
+
+class _AudioTrackPickerSheetState extends State<_AudioTrackPickerSheet> {
+  late Tracks _tracks = widget.player.state.tracks;
+  late Track _current = widget.player.state.track;
+  StreamSubscription<Tracks>? _tracksSub;
+  StreamSubscription<Track>? _trackSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _tracksSub = widget.player.stream.tracks.listen((tracks) {
+      if (mounted) setState(() => _tracks = tracks);
+    });
+    _trackSub = widget.player.stream.track.listen((track) {
+      if (mounted) setState(() => _current = track);
+    });
+  }
+
+  @override
+  void dispose() {
+    _tracksSub?.cancel();
+    _trackSub?.cancel();
+    super.dispose();
+  }
+
+  String _labelFor(AudioTrack t) {
+    if (t.title != null && t.title!.trim().isNotEmpty) return t.title!.trim();
+    final lang = t.language?.trim();
+    if (lang != null &&
+        lang.isNotEmpty &&
+        lang.toLowerCase() != 'und' &&
+        lang.toLowerCase() != 'unknown') {
+      return OpenSubtitlesService.displayLanguageName(lang) ?? lang.toUpperCase();
+    }
+    return 'Ljudspår ${t.id}';
+  }
+
+  String? _detailsFor(AudioTrack t) {
+    final parts = <String>[];
+    if (t.codec != null && t.codec!.isNotEmpty) {
+      parts.add(t.codec!.toUpperCase());
+    }
+    final channels = t.channels ??
+        (t.channelscount != null && t.channelscount! > 0
+            ? _audioChannelLabel(t.channelscount!)
+            : null);
+    if (channels != null && channels.isNotEmpty) parts.add(channels);
+    if (t.samplerate != null && t.samplerate! > 0) {
+      parts.add('${(t.samplerate! / 1000).toStringAsFixed(1)} kHz');
+    }
+    if (t.bitrate != null && t.bitrate! > 0) {
+      parts.add(_fmtBitrate(t.bitrate!));
+    }
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
+
+  Future<void> _select(AudioTrack track) async {
+    try {
+      await widget.player.setAudioTrack(track);
+    } catch (_) {
+      // Spåret kan ha försvunnit om strömmen byttes.
+    }
+    if (mounted) Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final preferred = SubtitleLanguageSettings.preferred.value;
+    final tracks = _tracks.audio
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .toList()
+      ..sort((a, b) {
+        final am = OpenSubtitlesService.matchesTrackLanguage(
+            '${a.title ?? ''} ${a.language ?? ''}', preferred)
+            ? 0
+            : 1;
+        final bm = OpenSubtitlesService.matchesTrackLanguage(
+            '${b.title ?? ''} ${b.language ?? ''}', preferred)
+            ? 0
+            : 1;
+        return am.compareTo(bm);
+      });
+    final active = _current.audio;
+
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 20,
+        right: 20,
+        top: 20,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+      ),
+      child: SizedBox(
+        height: 420,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.audiotrack, color: Colors.blueAccent),
+                const SizedBox(width: 8),
+                Text('Ljudspår',
+                    style: Theme.of(context).textTheme.titleMedium),
+                const Spacer(),
+                TextButton(
+                  onPressed: () => _select(AudioTrack.auto()),
+                  child: const Text('Auto'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: tracks.isEmpty
+                  ? const Center(
+                      child: Text(
+                        'Inga ljudspår tillgängliga för denna ström',
+                        style: TextStyle(color: Colors.white60),
+                      ),
+                    )
+                  : ListView.builder(
+                      itemCount: tracks.length,
+                      itemBuilder: (_, i) {
+                        final t = tracks[i];
+                        final selected = active.id == t.id && !active.uri;
+                        final details = _detailsFor(t);
+                        return ListTile(
+                          leading: Icon(
+                            Icons.volume_up_rounded,
+                            color: selected ? Colors.blueAccent : Colors.white54,
+                          ),
+                          title: Text(
+                            _labelFor(t),
+                            style: TextStyle(
+                              fontWeight: selected
+                                  ? FontWeight.w700
+                                  : FontWeight.normal,
+                              color: selected ? Colors.blueAccent : null,
+                            ),
+                          ),
+                          subtitle: details != null ? Text(details) : null,
+                          trailing: selected
+                              ? const Icon(Icons.check, color: Colors.blueAccent)
+                              : null,
+                          selected: selected,
+                          onTap: () => _select(t),
+                        );
+                      },
+                    ),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.volume_off, color: Colors.white54),
+              title: const Text('Stäng av ljud'),
+              trailing: active.id == 'no'
+                  ? const Icon(Icons.check, color: Colors.blueAccent)
+                  : null,
+              onTap: () => _select(AudioTrack.no()),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Liten overlay som visar videoströmmens kvalitet (t.ex. 720p) och metadata.
+class _StreamInfoOverlay extends StatefulWidget {
+  final Player player;
+  const _StreamInfoOverlay({super.key, required this.player});
+
+  @override
+  State<_StreamInfoOverlay> createState() => _StreamInfoOverlayState();
+}
+
+class _StreamInfoOverlayState extends State<_StreamInfoOverlay> {
+  VideoParams _videoParams = const VideoParams();
+  AudioParams _audioParams = const AudioParams();
+  VideoTrack _videoTrack = const VideoTrack('auto', null, null);
+  AudioTrack _audioTrack = const AudioTrack('auto', null, null);
+  StreamSubscription<VideoParams>? _paramsSub;
+  StreamSubscription<AudioParams>? _audioParamsSub;
+  StreamSubscription<Track>? _trackSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _videoParams = widget.player.state.videoParams;
+    _audioParams = widget.player.state.audioParams;
+    _videoTrack = widget.player.state.track.video;
+    _audioTrack = widget.player.state.track.audio;
+    _paramsSub = widget.player.stream.videoParams.listen((params) {
+      if (!mounted) return;
+      setState(() => _videoParams = params);
+    });
+    _audioParamsSub = widget.player.stream.audioParams.listen((params) {
+      if (!mounted) return;
+      setState(() => _audioParams = params);
+    });
+    _trackSub = widget.player.stream.track.listen((track) {
+      if (!mounted) return;
+      setState(() {
+        _videoTrack = track.video;
+        _audioTrack = track.audio;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _paramsSub?.cancel();
+    _audioParamsSub?.cancel();
+    _trackSub?.cancel();
+    super.dispose();
+  }
+
+  int? get _height {
+    final h = _videoParams.h ?? _videoParams.dh ?? _videoTrack.h;
+    return (h != null && h > 0) ? h : null;
+  }
+
+  int? get _width {
+    final w = _videoParams.w ?? _videoParams.dw ?? _videoTrack.w;
+    return (w != null && w > 0) ? w : null;
+  }
+
+  String _qualityText(int h) => h >= 2160 ? '4K' : '${h}p';
+
+  IconData _qualityIcon(int h) {
+    if (h >= 2160) return Icons.four_k;
+    if (h >= 1080) return Icons.hd;
+    if (h >= 720) return Icons.high_quality;
+    return Icons.sd;
+  }
+
+  Color _qualityColor(int h) {
+    if (h >= 2160) return const Color(0xFFB197FC);
+    if (h >= 1080) return Colors.blueAccent;
+    if (h >= 720) return const Color(0xFF38D9A9);
+    return Colors.orangeAccent;
+  }
+
+  String? _buildAudioText() {
+    final parts = <String>[];
+    final codec = _audioTrack.codec;
+    if (codec != null && codec.isNotEmpty) {
+      parts.add(codec.toUpperCase());
+    }
+    final channelsText = _audioParams.hrChannels ??
+        _audioParams.channels ??
+        _audioTrack.channels;
+    if (channelsText != null && channelsText.isNotEmpty) {
+      parts.add(channelsText);
+    } else {
+      final count = _audioParams.channelCount ?? _audioTrack.channelscount;
+      if (count != null && count > 0) {
+        parts.add(_audioChannelLabel(count));
+      }
+    }
+    final lang = _audioTrack.language;
+    if (lang != null &&
+        lang.isNotEmpty &&
+        lang.toLowerCase() != 'und' &&
+        lang.toLowerCase() != 'unknown') {
+      parts.add(lang.toUpperCase());
+    }
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: StreamInfoSettings.visible,
+      builder: (context, visible, _) {
+        if (!visible) return const SizedBox.shrink();
+        final h = _height;
+        if (h == null) return const SizedBox.shrink();
+        final w = _width;
+        final quality = _qualityText(h);
+        final color = _qualityColor(h);
+
+        final details = <String>[];
+        if (w != null) details.add('$w×$h');
+        final codec = _videoTrack.codec;
+        if (codec != null && codec.isNotEmpty) {
+          details.add(codec.toUpperCase());
+        }
+        final fps = _videoTrack.fps;
+        if (fps != null && fps > 0) details.add('${fps.round()} fps');
+        final bitrate = _videoTrack.bitrate;
+        if (bitrate != null && bitrate > 0) {
+          details.add(_fmtBitrate(bitrate));
+        }
+        final audioText = _buildAudioText();
+
+        return IgnorePointer(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xB30B0D12),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(_qualityIcon(h), size: 15, color: color),
+                    const SizedBox(width: 5),
+                    Text(
+                      quality,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: color,
+                      ),
+                    ),
+                    if (details.isNotEmpty) ...[
+                      const SizedBox(width: 6),
+                      Text(
+                        details.join(' · '),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.white.withValues(alpha: 0.75),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                if (audioText != null) ...[
+                  const SizedBox(height: 3),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.volume_up_rounded,
+                        size: 13,
+                        color: Colors.white.withValues(alpha: 0.7),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        audioText,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Colors.white.withValues(alpha: 0.75),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 /// ================= INSTÄLLNINGAR =================
 class SettingsScreen extends StatefulWidget {
   final VoidCallback onLogout;
@@ -2557,6 +3537,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _openSubApiKeyCtrl = TextEditingController();
   String _subtitleLanguage = OpenSubtitlesService.defaultLanguage;
   int _cacheHours = XtreamService.defaultCacheHours;
+  int _bufferKb = PlayerSettings.defaultBufferKb;
+  bool _showStreamInfo = true;
   bool _epgEnabled = true;
   int _epgCacheHours = XtreamService.defaultEpgCacheHours;
   double _subFontSize = 32.0;
@@ -2602,6 +3584,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _cacheHours = XtreamService.cacheIntervalOptions.containsKey(savedCache)
           ? savedCache
           : XtreamService.defaultCacheHours;
+      _bufferKb = PlayerSettings.bufferKb;
+      _showStreamInfo = StreamInfoSettings.visible.value;
       _epgEnabled = savedEpgEnabled;
       _epgCacheHours =
           XtreamService.epgCacheIntervalOptions.containsKey(savedEpgCache)
@@ -2642,14 +3626,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _setSubtitleLanguage(String lang) async {
     setState(() => _subtitleLanguage = lang);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(OpenSubtitlesService.prefsLanguage, lang);
+    await SubtitleLanguageSettings.setLanguage(lang);
   }
 
   Future<void> _setCacheHours(int hours) async {
     setState(() => _cacheHours = hours);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(XtreamService.prefsCacheHours, hours);
+  }
+
+  Future<void> _setBufferKb(int kb) async {
+    setState(() => _bufferKb = kb);
+    await PlayerSettings.setBufferKb(kb);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+              'Buffertstorlek sparad. Gäller nya spelare (starta om appen för Live TV).'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _setShowStreamInfo(bool value) async {
+    setState(() => _showStreamInfo = value);
+    await StreamInfoSettings.setVisible(value);
   }
 
   void _clearIptvCache() {
@@ -2776,6 +3777,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
               label: const Text('Rensa EPG-cache'),
               onPressed: _clearEpgCache,
             ),
+          ),
+          const SizedBox(height: 32),
+          const Divider(),
+          const SizedBox(height: 24),
+          Row(
+            children: [
+              const _SourceBadge(label: 'VIDEO', color: Color(0xFF9C36B5)),
+              const SizedBox(width: 10),
+              Text('Uppspelning & buffert',
+                  style: Theme.of(context).textTheme.titleMedium),
+            ],
+          ),
+          const SizedBox(height: 12),
+          const Text(
+            'Välj hur mycket video som ska buffras innan uppspelning. Liten buffert ger snabbare start (bra för Live TV), större buffert ger jämnare uppspelning vid instabila nätverk.',
+            style: TextStyle(color: Colors.white70),
+          ),
+          const SizedBox(height: 12),
+          DropdownButtonFormField<int>(
+            initialValue: _bufferKb,
+            decoration: const InputDecoration(
+              labelText: 'Buffertstorlek',
+              border: OutlineInputBorder(),
+            ),
+            items: PlayerSettings.bufferOptions.entries
+                .map((e) => DropdownMenuItem(
+                      value: e.key,
+                      child: Text(e.value),
+                    ))
+                .toList(),
+            onChanged: (v) {
+              if (v != null) _setBufferKb(v);
+            },
+          ),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Visa info-overlay för videoström'),
+            subtitle: const Text(
+                'Visar kvalitet (t.ex. 720p), codec, FPS och ljudtyp ovanpå videon.'),
+            value: _showStreamInfo,
+            onChanged: _setShowStreamInfo,
           ),
           const SizedBox(height: 32),
           const Divider(),
@@ -3080,7 +4123,15 @@ class IptvVodCatalogScreen extends StatefulWidget {
 }
 
 class _IptvVodCatalogScreenState extends State<IptvVodCatalogScreen> {
+  static const String _prefsHiddenVodCategories = 'hidden_vod_category_ids';
+  static const String _prefsHiddenSeriesCategories =
+      'hidden_series_category_ids';
+
+  String get _prefsHiddenKey =>
+      widget.type == 'series' ? _prefsHiddenSeriesCategories : _prefsHiddenVodCategories;
   List<XtreamCategory> _categories = [];
+  List<XtreamCategory> _allCategories = [];
+  Set<String> _hiddenCategoryIds = {};
   List<XtreamVodItem> _allMovies = [];
   List<XtreamSeriesItem> _allSeries = [];
 
@@ -3108,14 +4159,24 @@ class _IptvVodCatalogScreenState extends State<IptvVodCatalogScreen> {
     super.dispose();
   }
 
+  List<XtreamCategory> _visibleCategories() {
+    return _allCategories
+        .where((c) => !_hiddenCategoryIds.contains(c.id))
+        .toList();
+  }
+
   Future<void> _loadData() async {
     try {
+      final prefs = await SharedPreferences.getInstance();
+      _hiddenCategoryIds =
+          (prefs.getStringList(_prefsHiddenKey) ?? []).toSet();
       if (widget.type == 'series') {
         final cats = await widget.service.getSeriesCategories();
         final list = await widget.service.getSeries();
         if (mounted) {
           setState(() {
-            _categories = cats;
+            _allCategories = cats;
+            _categories = _visibleCategories();
             _allSeries = list;
             _loading = false;
           });
@@ -3125,7 +4186,8 @@ class _IptvVodCatalogScreenState extends State<IptvVodCatalogScreen> {
         final list = await widget.service.getVodStreams();
         if (mounted) {
           setState(() {
-            _categories = cats;
+            _allCategories = cats;
+            _categories = _visibleCategories();
             _allMovies = list;
             _loading = false;
           });
@@ -3137,6 +4199,167 @@ class _IptvVodCatalogScreenState extends State<IptvVodCatalogScreen> {
     }
   }
 
+  Future<void> _saveHiddenCategories() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_prefsHiddenKey, _hiddenCategoryIds.toList());
+  }
+
+  Future<void> _openCategoryManager() async {
+    final tempHidden = Set<String>.from(_hiddenCategoryIds);
+    final searchCtrl = TextEditingController();
+    String query = '';
+    await showDialog<void>(
+      context: context,
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            final filtered = _allCategories.where((cat) {
+              if (query.isEmpty) return true;
+              final q = query.toLowerCase();
+              return cat.name.toLowerCase().contains(q);
+            }).toList();
+            return AlertDialog(
+              title: const Text('Visa/dölj grupper'),
+              content: SizedBox(
+                width: 900,
+                height: 560,
+                child: _allCategories.isEmpty
+                    ? const Center(child: Text('Inga grupper tillgängliga.'))
+                    : Column(
+                        children: [
+                          TextField(
+                            controller: searchCtrl,
+                            autofocus: true,
+                            decoration: InputDecoration(
+                              hintText: 'Filtrera grupper (t.ex. SE)',
+                              prefixIcon: const Icon(Icons.search),
+                              border: const OutlineInputBorder(),
+                              isDense: true,
+                              suffixIcon: query.isEmpty
+                                  ? null
+                                  : IconButton(
+                                      tooltip: 'Rensa filter',
+                                      icon: const Icon(Icons.clear),
+                                      onPressed: () {
+                                        searchCtrl.clear();
+                                        setDialogState(() => query = '');
+                                      },
+                                    ),
+                            ),
+                            onChanged: (value) =>
+                                setDialogState(() => query = value.trim()),
+                          ),
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              query.isEmpty
+                                  ? '${_allCategories.length} grupper'
+                                  : '${filtered.length} av ${_allCategories.length} grupper',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Colors.white.withValues(alpha: 0.65),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Expanded(
+                            child: filtered.isEmpty
+                                ? const Center(
+                                    child: Text('Inga grupper matchar filtret.'),
+                                  )
+                                : GridView.builder(
+                                    itemCount: filtered.length,
+                                    gridDelegate:
+                                        const SliverGridDelegateWithFixedCrossAxisCount(
+                                      crossAxisCount: 3,
+                                      mainAxisExtent: 44,
+                                      crossAxisSpacing: 8,
+                                      mainAxisSpacing: 2,
+                                    ),
+                                    itemBuilder: (context, i) {
+                                      final cat = filtered[i];
+                                      final visible =
+                                          !tempHidden.contains(cat.id);
+                                      return CheckboxListTile(
+                                        value: visible,
+                                        dense: true,
+                                        contentPadding: EdgeInsets.zero,
+                                        visualDensity: VisualDensity.compact,
+                                        controlAffinity:
+                                            ListTileControlAffinity.leading,
+                                        title: Text(
+                                          cat.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                        onChanged: (value) {
+                                          setDialogState(() {
+                                            if (value == true) {
+                                              tempHidden.remove(cat.id);
+                                            } else {
+                                              tempHidden.add(cat.id);
+                                            }
+                                          });
+                                        },
+                                      );
+                                    },
+                                  ),
+                          ),
+                        ],
+                      ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    setDialogState(() {
+                      for (final cat in filtered) {
+                        tempHidden.remove(cat.id);
+                      }
+                    });
+                  },
+                  child: Text(query.isEmpty ? 'Visa alla' : 'Visa matchande'),
+                ),
+                TextButton(
+                  onPressed: () {
+                    setDialogState(() {
+                      for (final cat in filtered) {
+                        tempHidden.add(cat.id);
+                      }
+                    });
+                  },
+                  child: Text(query.isEmpty ? 'Dölj alla' : 'Dölj matchande'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Avbryt'),
+                ),
+                FilledButton(
+                  onPressed: () async {
+                    setState(() {
+                      _hiddenCategoryIds = Set<String>.from(tempHidden);
+                      _categories = _visibleCategories();
+                      if (_selectedCategoryId != null &&
+                          !_categories.any((c) => c.id == _selectedCategoryId)) {
+                        _selectedCategoryId = null;
+                      }
+                    });
+                    await _saveHiddenCategories();
+                    if (context.mounted) Navigator.pop(context);
+                  },
+                  child: const Text('Spara'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    // Dispose after dialog exit animation to avoid "used after being disposed".
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    searchCtrl.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final isSeries = widget.type == 'series';
@@ -3144,15 +4367,17 @@ class _IptvVodCatalogScreenState extends State<IptvVodCatalogScreen> {
 
     // Filtrera lista på vald kategori + sökord
     final filteredMovies = _allMovies.where((m) {
-      final matchCat =
-          _selectedCategoryId == null || m.categoryId == _selectedCategoryId;
+      final matchCat = _selectedCategoryId == null
+          ? !_hiddenCategoryIds.contains(m.categoryId)
+          : m.categoryId == _selectedCategoryId;
       final matchQuery = q.isEmpty || m.name.toLowerCase().contains(q);
       return matchCat && matchQuery;
     }).toList();
 
     final filteredSeries = _allSeries.where((s) {
-      final matchCat =
-          _selectedCategoryId == null || s.categoryId == _selectedCategoryId;
+      final matchCat = _selectedCategoryId == null
+          ? !_hiddenCategoryIds.contains(s.categoryId)
+          : s.categoryId == _selectedCategoryId;
       final matchQuery = q.isEmpty || s.name.toLowerCase().contains(q);
       return matchCat && matchQuery;
     }).toList();
@@ -3201,6 +4426,13 @@ class _IptvVodCatalogScreenState extends State<IptvVodCatalogScreen> {
               : 'IPTV-katalog: Filmer ($count)',
         ),
         backgroundColor: const Color(0xFF16181D),
+        actions: [
+          IconButton(
+            tooltip: 'Visa/dölj grupper',
+            icon: const Icon(Icons.filter_list),
+            onPressed: _openCategoryManager,
+          ),
+        ],
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
@@ -3213,6 +4445,26 @@ class _IptvVodCatalogScreenState extends State<IptvVodCatalogScreen> {
                     color: const Color(0xFF12141A),
                     child: ListView(
                       children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'Grupper',
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.8),
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: _openCategoryManager,
+                                child: const Text('Hantera'),
+                              ),
+                            ],
+                          ),
+                        ),
                         ListTile(
                           selected: _selectedCategoryId == null,
                           selectedTileColor:
@@ -3222,6 +4474,15 @@ class _IptvVodCatalogScreenState extends State<IptvVodCatalogScreen> {
                               setState(() => _selectedCategoryId = null),
                         ),
                         const Divider(height: 1),
+                        if (_categories.isEmpty && _allCategories.isNotEmpty)
+                          const Padding(
+                            padding: EdgeInsets.all(16),
+                            child: Text(
+                              'Alla grupper är dolda.\nTryck på "Hantera" för att visa några igen.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: Colors.white54),
+                            ),
+                          ),
                         ..._categories.map(
                           (c) => ListTile(
                             dense: true,

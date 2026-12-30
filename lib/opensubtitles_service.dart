@@ -128,27 +128,82 @@ class OpenSubtitlesService {
     'tr': 'Turkiska',
   };
 
-  /// ISO 639-1 (2-letter) → ISO 639-2/B (3-letter) codes used by OpenSubtitles v3
+  /// Aliaser för ISO-koder, engelska och svenska namn – används både för
+  /// OpenSubtitles-resultat och inbäddade undertexter från IPTV-strömmen.
   static const Map<String, List<String>> _langAliases = {
-    'sv': ['swe', 'sv'],
-    'en': ['eng', 'en'],
-    'no': ['nor', 'nob', 'nno', 'no'],
-    'da': ['dan', 'da'],
-    'fi': ['fin', 'fi'],
-    'de': ['ger', 'deu', 'de'],
-    'es': ['spa', 'es'],
-    'fr': ['fre', 'fra', 'fr'],
-    'it': ['ita', 'it'],
-    'nl': ['dut', 'nld', 'nl'],
-    'pl': ['pol', 'pl'],
-    'ar': ['ara', 'ar'],
-    'tr': ['tur', 'tr'],
+    'sv': [
+      'sv', 'swe', 'sve', 'se', 'svenska', 'swedish', 'sv-se',
+    ],
+    'en': [
+      'en', 'eng', 'en-us', 'en-gb', 'english', 'engelska',
+    ],
+    'no': [
+      'no', 'nor', 'nob', 'nno', 'norska', 'norwegian',
+    ],
+    'da': [
+      'da', 'dan', 'dk', 'danska', 'danish',
+    ],
+    'fi': [
+      'fi', 'fin', 'suomi', 'finnish', 'finska',
+    ],
+    'de': [
+      'de', 'ger', 'deu', 'tyska', 'german',
+    ],
+    'es': [
+      'es', 'spa', 'spanska', 'spanish',
+    ],
+    'fr': [
+      'fr', 'fre', 'fra', 'franska', 'french',
+    ],
+    'it': [
+      'it', 'ita', 'italienska', 'italian',
+    ],
+    'nl': [
+      'nl', 'dut', 'nld', 'nederländska', 'dutch',
+    ],
+    'pl': [
+      'pl', 'pol', 'polska', 'polish',
+    ],
+    'ar': [
+      'ar', 'ara', 'arabiska', 'arabic',
+    ],
+    'tr': [
+      'tr', 'tur', 'turkiska', 'turkish',
+    ],
   };
 
   static bool matchesLanguage(String subLang, String selectedLang) {
-    final norm = subLang.trim().toLowerCase();
+    return matchesTrackLanguage(subLang, selectedLang);
+  }
+
+  /// Matchar både korta koder ('sv', 'swe', 'sv-se') och textetiketter
+  /// ('Svenska', 'Swedish', 'Danish', 'Danska') från inbäddade spår.
+  static bool matchesTrackLanguage(String label, String selectedLang) {
+    final norm = label.trim().toLowerCase();
+    if (norm.isEmpty || norm == 'und' || norm == 'unknown') return false;
     final aliases = _langAliases[selectedLang] ?? [selectedLang.toLowerCase()];
-    return aliases.contains(norm);
+    for (final alias in aliases) {
+      if (alias.length <= 2) {
+        final boundary = RegExp(
+            r'(^|[^a-z0-9])${RegExp.escape(alias)}([^a-z0-9]|$)');
+        if (boundary.hasMatch(norm)) return true;
+      } else if (norm.contains(alias)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Översätter en ISO-kod eller alias ('swe', 'sv-se', 'Swedish') till
+  /// svenskt språknamn, t.ex. 'Svenska'. Returnerar null om okänt.
+  static String? displayLanguageName(String code) {
+    final norm = code.trim().toLowerCase();
+    for (final entry in _langAliases.entries) {
+      if (entry.value.contains(norm)) {
+        return supportedLanguages[entry.key];
+      }
+    }
+    return null;
   }
 
   /// Fetch subtitles via OpenSubtitles v3 (Stremio addon) – no API key needed!
@@ -335,5 +390,27 @@ class OpenSubtitlesService {
       throw Exception('OpenSubtitles returnerade ingen nedladdningslänk.');
     }
     return link;
+  }
+}
+
+
+/// Globalt valt standardspråk för undertexter, synkat med Inställningar.
+class SubtitleLanguageSettings {
+  static final ValueNotifier<String> preferred =
+      ValueNotifier<String>(OpenSubtitlesService.defaultLanguage);
+
+  static Future<void> load() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(OpenSubtitlesService.prefsLanguage) ??
+        OpenSubtitlesService.defaultLanguage;
+    preferred.value = OpenSubtitlesService.supportedLanguages.containsKey(saved)
+        ? saved
+        : OpenSubtitlesService.defaultLanguage;
+  }
+
+  static Future<void> setLanguage(String lang) async {
+    preferred.value = lang;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(OpenSubtitlesService.prefsLanguage, lang);
   }
 }
